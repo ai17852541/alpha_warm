@@ -35,6 +35,9 @@ export interface RawExchangeMarket {
   sells1h?: number;
   openInterestUsd?: number;
   fundingRatePct?: number;
+  oiChangePct?: number;
+  perpCvdUsd?: number;
+  perpSource?: string;
   pairCreatedAt?: number;
   dexUrl?: string;
   updatedAt: number;

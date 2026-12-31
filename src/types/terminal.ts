@@ -161,6 +161,9 @@ export interface TokenCandidate {
   low24h?: number;
   openInterestUsd?: number;
   fundingRatePct?: number;
+  oiChangePct?: number;
+  perpCvdUsd?: number;
+  perpSource?: string;
   pairCreatedAt?: number;
   status: TokenStatus;
   tag: string;

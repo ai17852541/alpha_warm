@@ -104,7 +104,7 @@ export interface TrackedSignal {
 
 export interface SignalWatcherHealth {
   wsConnected: boolean;
-  wsMode: 'custom' | 'binance' | 'rest-fallback';
+  wsMode: 'custom' | 'binance' | 'bybit' | 'okx' | 'rest-fallback';
   wsStreams: string[];
   lastTickAt: number | null;
   lastFallbackPollAt?: number | null;
@@ -404,6 +404,10 @@ export function formatGoshaTelegramMessage(
     initiativeRatio: signal.initiativeRatio,
     divergences: signal.divergences,
     depth,
+    openInterestUsd: token.openInterestUsd,
+    fundingRatePct: token.fundingRatePct,
+    oiChangePct: token.oiChangePct,
+    perpCvdUsd: token.perpCvdUsd,
   });
 
   return formatTelegramSignalHtml({
@@ -448,6 +452,10 @@ export function formatFvgTelegramMessage(
     initiativeRatio: 1,
     divergences: [],
     fvgSizePct: zone.sizePct,
+    openInterestUsd: token.openInterestUsd,
+    fundingRatePct: token.fundingRatePct,
+    oiChangePct: token.oiChangePct,
+    perpCvdUsd: token.perpCvdUsd,
   });
 
   return formatTelegramSignalHtml({

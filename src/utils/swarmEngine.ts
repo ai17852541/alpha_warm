@@ -47,7 +47,7 @@ function getChainFeeLabel(chain: Chain, exchangeKind: TokenCandidate['exchangeKi
 }
 
 export function buildRealAgents(
-  market: Pick<TokenCandidate, 'exchangeKind' | 'exchangeLabel' | 'volume24h' | 'change24h' | 'liquidity' | 'openInterestUsd' | 'fundingRatePct'>,
+  market: Pick<TokenCandidate, 'exchangeKind' | 'exchangeLabel' | 'volume24h' | 'change24h' | 'liquidity' | 'openInterestUsd' | 'fundingRatePct' | 'perpCvdUsd' | 'perpSource'>,
   safety: TokenSafety,
   status: TokenStatus
 ): Record<AgentId, AgentEvaluation> {
@@ -190,16 +190,16 @@ export function buildRealAgents(
       status: sentStatus,
       score: sentScore,
       metric:
-        bsr !== null
-          ? `${bsr.toFixed(2)}x B/S`
-          : market.fundingRatePct !== undefined
-            ? `fund ${market.fundingRatePct.toFixed(4)}%`
+        market.fundingRatePct !== undefined
+          ? `fund ${market.fundingRatePct >= 0 ? '+' : ''}${market.fundingRatePct.toFixed(4)}%`
+          : bsr !== null
+            ? `${bsr.toFixed(2)}x B/S`
             : 'Live tape',
       detail:
-        bsr !== null
-          ? `Real buy/sell transaction ratio from live prints (${safety.buys24h ?? safety.buys1h ?? 0} buys vs ${safety.sells24h ?? safety.sells1h ?? 0} sells).`
-          : market.fundingRatePct !== undefined
-            ? `Hyperliquid live funding rate: ${market.fundingRatePct.toFixed(4)}%.`
+        market.openInterestUsd !== undefined && market.fundingRatePct !== undefined
+          ? `${market.perpSource ?? market.exchangeLabel} perp OI $${market.openInterestUsd >= 1e9 ? `${(market.openInterestUsd / 1e9).toFixed(2)}B` : `${(market.openInterestUsd / 1e6).toFixed(1)}M`} · funding ${market.fundingRatePct >= 0 ? '+' : ''}${market.fundingRatePct.toFixed(4)}%${market.perpCvdUsd !== undefined ? ` · 60m perp CVD ${market.perpCvdUsd >= 0 ? '+' : '-'}$${(Math.abs(market.perpCvdUsd) / 1e3).toFixed(0)}K` : ''}.`
+          : bsr !== null
+            ? `Real buy/sell transaction ratio from live prints (${safety.buys24h ?? safety.buys1h ?? 0} buys vs ${safety.sells24h ?? safety.sells1h ?? 0} sells).`
             : `Derived from live trade tape on ${market.exchangeLabel}.`,
       color: '#F43F5E',
     },

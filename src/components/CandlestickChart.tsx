@@ -3,6 +3,7 @@ import type { OpenPosition, RealTrade, Timeframe, TokenCandidate } from '../type
 import { formatCompactUsd, formatPrice, formatSignedPct } from '../utils/formatters';
 import {
   buildFootprintBars,
+  computeFootprintTelemetry,
   computeIndicators,
   computeVolumeProfile,
   computeZonerLevels,
@@ -28,7 +29,7 @@ interface CandlestickChartProps {
 }
 
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h'];
-type ChartMode = 'candles' | 'footprint';
+type ChartMode = 'candles' | 'footprint' | 'both';
 
 const BAR_CLASS_META: Record<BarClassification, { label: string; color: string }> = {
   PUSH_UP: { label: 'PUSH ↑', color: '#10B981' },
@@ -56,6 +57,7 @@ export function CandlestickChart({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [chartMode, setChartMode] = useState<ChartMode>('candles');
   const [showEma, setShowEma] = useState<boolean>(true);
+  const [showVwap, setShowVwap] = useState<boolean>(true);
   const [showVp, setShowVp] = useState<boolean>(true);
   const [vpDeltaMode, setVpDeltaMode] = useState<boolean>(false);
   const [showZones, setShowZones] = useState<boolean>(false);
@@ -70,11 +72,13 @@ export function CandlestickChart({
 
   const candles = token.candles[timeframe] ?? [];
 
-  const { footprintSlice, fvgZones, goshaSignals } = useMemo(() => {
-    const fp = buildFootprintBars(candles, realTrades, 6);
+  const { footprintSlice, indicators, fpTelemetry, fvgZones, goshaSignals } = useMemo(() => {
+    const fp = buildFootprintBars(candles, realTrades, 8);
     const ind = computeIndicators(candles, fp);
     return {
       footprintSlice: fp,
+      indicators: ind,
+      fpTelemetry: computeFootprintTelemetry(fp, ind),
       fvgZones: detectFvgZones(candles),
       goshaSignals: runGoshaAnalyzer(fp, ind, goshaDepth, goshaMinVol),
     };
@@ -83,8 +87,10 @@ export function CandlestickChart({
   const volumeProfile = useMemo(() => computeVolumeProfile(footprintSlice, 16), [footprintSlice]);
   const zonerLevels = useMemo(() => computeZonerLevels(candles), [candles]);
 
-  const visibleCandles = chartMode === 'footprint' ? candles.slice(-11) : candles;
-  const visibleFp = chartMode === 'footprint' ? footprintSlice.slice(-11) : footprintSlice;
+  const sliceCount = chartMode === 'footprint' ? 11 : chartMode === 'both' ? 14 : candles.length;
+  const visibleCandles = sliceCount < candles.length ? candles.slice(-sliceCount) : candles;
+  const visibleFp = sliceCount < footprintSlice.length ? footprintSlice.slice(-sliceCount) : footprintSlice;
+  const visibleInd = sliceCount < indicators.length ? indicators.slice(-sliceCount) : indicators;
   const sliceOffset = candles.length - visibleCandles.length;
 
   const chart = useMemo(() => {
@@ -129,6 +135,14 @@ export function CandlestickChart({
       })
       .join(' ');
 
+    const vwapPath = visibleInd
+      .map((indPt, i) => {
+        const x = padLeft + i * stepX + stepX / 2;
+        const y = priceToY(indPt.vwap);
+        return `${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+      })
+      .join(' ');
+
     return {
       w,
       h,
@@ -144,16 +158,18 @@ export function CandlestickChart({
       yTicks,
       maxVol,
       emaPath,
+      vwapPath,
       lastEma: emaValues[emaValues.length - 1],
       yMin,
       yMax,
     };
-  }, [visibleCandles, showVp]);
+  }, [visibleCandles, visibleInd, showVp]);
 
   const hasCandles = visibleCandles.length > 0;
   const lastCandle = hasCandles ? visibleCandles[visibleCandles.length - 1] : null;
   const inspected = hasCandles ? (hoverIdx !== null && visibleCandles[hoverIdx] ? visibleCandles[hoverIdx] : lastCandle!) : null;
   const inspectedFp = hasCandles ? (hoverIdx !== null && visibleFp[hoverIdx] ? visibleFp[hoverIdx] : visibleFp[visibleFp.length - 1]) : null;
+  const inspectedInd = hasCandles ? (hoverIdx !== null && visibleInd[hoverIdx] ? visibleInd[hoverIdx] : visibleInd[visibleInd.length - 1]) : null;
   const lastY = lastCandle ? chart.priceToY(lastCandle.close) : chart.padTop;
   const lastUp = lastCandle ? lastCandle.close >= lastCandle.open : true;
 
@@ -191,9 +207,9 @@ export function CandlestickChart({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {/* Candles vs DeltaRiver Footprint Cluster Mode */}
+          {/* Candles vs DeltaRiver Footprint Cluster vs Both Mode */}
           <div className="flex items-center gap-0.5 bg-[#F4F5F7] dark:bg-[#151A26] p-0.5 rounded-lg">
-            {(['candles', 'footprint'] as ChartMode[]).map((m) => (
+            {(['candles', 'footprint', 'both'] as ChartMode[]).map((m) => (
               <button
                 key={m}
                 type="button"
@@ -204,7 +220,7 @@ export function CandlestickChart({
                     : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
                 }`}
               >
-                {m === 'candles' ? 'Candles' : 'Footprint'}
+                {m === 'candles' ? 'Candles' : m === 'footprint' ? 'Footprint' : 'Both'}
               </button>
             ))}
           </div>
@@ -253,6 +269,7 @@ export function CandlestickChart({
               title: 'Click two candles to measure % move and estimated profit ($)',
             },
             { label: 'EMA 9', active: showEma, onClick: () => setShowEma((v) => !v), title: 'EMA-9 trend overlay' },
+            { label: 'VWAP', active: showVwap, onClick: () => setShowVwap((v) => !v), title: 'Session VWAP institutional anchor' },
           ].map((btn) => (
             <button
               key={btn.label}
@@ -282,19 +299,79 @@ export function CandlestickChart({
               <span>
                 Δ{' '}
                 <strong className={inspectedFp.delta >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
-                  {inspectedFp.delta >= 0 ? '+' : ''}
+                  {inspectedFp.delta >= 0 ? '+' : '-'}
                   {formatCompactUsd(Math.abs(inspectedFp.delta)).replace('$', '')}
                 </strong>
               </span>
-              <span title="DeltaRiver Body vs Wick volume ratio">
-                B/W{' '}
-                <strong className="text-slate-700 dark:text-slate-300">
-                  {Math.round((inspectedFp.bodyVolume / Math.max(inspectedFp.volume, 1)) * 100)}%
+              {inspectedInd && (
+                <span title="Rolling 20-bar Delta Z-score">
+                  ΔZ{' '}
+                  <strong
+                    className={
+                      inspectedInd.deltaZ >= 1.2
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : inspectedInd.deltaZ <= -1.2
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-slate-700 dark:text-slate-300'
+                    }
+                  >
+                    {inspectedInd.deltaZ >= 0 ? '+' : ''}
+                    {inspectedInd.deltaZ.toFixed(1)}
+                  </strong>
+                </span>
+              )}
+              <span title="Session VWAP distance %">
+                VWAP{' '}
+                <strong className="text-cyan-600 dark:text-cyan-400">
+                  {fpTelemetry.vwapDistPct >= 0 ? '+' : ''}
+                  {fpTelemetry.vwapDistPct.toFixed(2)}%
                 </strong>
               </span>
+              {(inspectedFp.stackedBuyImbalances >= 3 || inspectedFp.stackedSellImbalances >= 3) && (
+                <span
+                  className={`font-bold ${
+                    inspectedFp.stackedBuyImbalances >= inspectedFp.stackedSellImbalances
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {Math.max(inspectedFp.stackedBuyImbalances, inspectedFp.stackedSellImbalances)}×STK
+                </span>
+              )}
+              {(inspectedFp.trappedBuyers || inspectedFp.trappedSellers) && (
+                <span className="font-bold text-amber-600 dark:text-amber-400">
+                  {inspectedFp.trappedSellers ? 'TRAP↑' : 'TRAP↓'}
+                </span>
+              )}
               {inspectedFp.barType !== 'NEUTRAL' && (
                 <span className="font-bold" style={{ color: BAR_CLASS_META[inspectedFp.barType].color }}>
                   {BAR_CLASS_META[inspectedFp.barType].label}
+                </span>
+              )}
+              {typeof token.openInterestUsd === 'number' && token.openInterestUsd > 0 && (
+                <span title={`Live Perpetual Open Interest (${token.perpSource ?? 'Perps'})`}>
+                  OI <strong className="text-slate-700 dark:text-slate-200">{formatCompactUsd(token.openInterestUsd)}</strong>
+                  {typeof token.oiChangePct === 'number' && Math.abs(token.oiChangePct) >= 0.01 && (
+                    <span className={token.oiChangePct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                      {' '}({token.oiChangePct >= 0 ? '+' : ''}{token.oiChangePct.toFixed(2)}%)
+                    </span>
+                  )}
+                </span>
+              )}
+              {typeof token.fundingRatePct === 'number' && Number.isFinite(token.fundingRatePct) && (
+                <span title="Perpetual Funding Rate">
+                  Fund{' '}
+                  <strong className={token.fundingRatePct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                    {token.fundingRatePct >= 0 ? '+' : ''}{token.fundingRatePct.toFixed(4)}%
+                  </strong>
+                </span>
+              )}
+              {typeof token.perpCvdUsd === 'number' && Math.abs(token.perpCvdUsd) > 0 && (
+                <span title="60m Rolling Perpetual Futures CVD">
+                  pCVD{' '}
+                  <strong className={token.perpCvdUsd >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                    {token.perpCvdUsd >= 0 ? '+' : '-'}{formatCompactUsd(Math.abs(token.perpCvdUsd)).replace('$', '')}
+                  </strong>
                 </span>
               )}
             </>
@@ -344,7 +421,7 @@ export function CandlestickChart({
             setHoveredMarkerId(null);
           }}
           role="img"
-          aria-label={`${chartMode === 'footprint' ? 'Footprint cluster' : 'Candlestick'} chart for ${token.ticker}`}
+          aria-label={`${chartMode === 'footprint' ? 'Footprint cluster' : chartMode === 'both' ? 'Candlestick and footprint cluster' : 'Candlestick'} chart for ${token.ticker}`}
         >
           {/* Horizontal dashed gridlines & right Y-axis labels */}
           {chart.yTicks.map((t, i) => (
@@ -561,9 +638,9 @@ export function CandlestickChart({
             return (
               <rect
                 key={`vol-${i}`}
-                x={cx - (chartMode === 'footprint' ? chart.stepX * 0.36 : chart.bodyW / 2)}
+                x={cx - (chartMode !== 'candles' ? chart.stepX * 0.36 : chart.bodyW / 2)}
                 y={baseY - volH}
-                width={chartMode === 'footprint' ? chart.stepX * 0.72 : chart.bodyW}
+                width={chartMode !== 'candles' ? chart.stepX * 0.72 : chart.bodyW}
                 height={Math.max(1.5, volH)}
                 rx="1"
                 fill={isUp ? '#10B981' : '#EF4444'}
@@ -700,27 +777,90 @@ export function CandlestickChart({
               );
             })}
 
-          {/* RENDER MODE B: DeltaRiver True Cluster Footprint Bars (Bid × Ask + Delta + POC + Imbalances) */}
-          {chartMode === 'footprint' &&
+          {/* RENDER MODE B/C: DeltaRiver True Cluster Footprint Bars (pure Footprint OR paired Candlestick + Footprint Both) */}
+          {(chartMode === 'footprint' || chartMode === 'both') &&
             visibleFp.map((fp, i) => {
-              const colX = chart.padLeft + i * chart.stepX + 2;
-              const colW = Math.max(24, chart.stepX - 4);
+              const slotX = chart.padLeft + i * chart.stepX;
+              const candle = visibleCandles[i];
+              const isBoth = chartMode === 'both';
+              const candleW = isBoth ? Math.max(4, Math.min(7, chart.stepX * 0.2)) : 0;
+              const candleCx = slotX + Math.max(4, chart.stepX * 0.14);
+              const colX = isBoth ? slotX + Math.max(9, chart.stepX * 0.27) : slotX + 2;
+              const colW = isBoth ? Math.max(18, chart.stepX * 0.7) : Math.max(24, chart.stepX - 4);
               const maxCellVol = Math.max(...fp.cells.map((cl) => cl.total), 1);
               const highY = chart.priceToY(fp.high);
               const lowY = chart.priceToY(fp.low);
-              const totalH = Math.max(48, lowY - highY);
+              const totalH = Math.max(58, lowY - highY);
               const cellH = totalH / fp.cells.length;
               const startY = Math.min(chart.plotH + chart.padTop - totalH, Math.max(chart.padTop, highY));
 
+              const isUp = candle ? candle.close >= candle.open : fp.delta >= 0;
+              const cColor = isUp ? '#10B981' : '#EF4444';
+              const cOpenY = candle ? chart.priceToY(candle.open) : highY;
+              const cCloseY = candle ? chart.priceToY(candle.close) : lowY;
+              const cBodyTop = Math.min(cOpenY, cCloseY);
+              const cBodyH = Math.max(2, Math.abs(cCloseY - cOpenY));
+
               return (
-                <g key={`fp-${i}`} onMouseEnter={() => setHoverIdx(i)} className="cursor-crosshair">
+                <g
+                  key={`fp-${i}`}
+                  onMouseEnter={() => setHoverIdx(i)}
+                  onClick={() => {
+                    if (!rulerActive) return;
+                    if (rulerStartIdx === null || rulerEndIdx !== null) {
+                      setRulerStartIdx(i);
+                      setRulerEndIdx(null);
+                    } else {
+                      setRulerEndIdx(i);
+                    }
+                  }}
+                  className="cursor-crosshair"
+                >
                   <rect
-                    x={chart.padLeft + i * chart.stepX}
+                    x={slotX}
                     y={chart.padTop}
                     width={chart.stepX}
                     height={chart.h - chart.padTop - 16}
                     fill="transparent"
                   />
+
+                  {/* Paired Candlestick inside Left Track when Both mode is active */}
+                  {isBoth && candle && (
+                    <g>
+                      <line x1={candleCx} y1={highY} x2={candleCx} y2={lowY} stroke={cColor} strokeWidth="1.2" />
+                      <rect
+                        x={candleCx - candleW / 2}
+                        y={cBodyTop}
+                        width={candleW}
+                        height={cBodyH}
+                        rx="1"
+                        fill={cColor}
+                      />
+                      {showBigTrades && fp.hasBigTrade && (
+                        <circle
+                          cx={candleCx}
+                          cy={chart.priceToY(fp.pocPrice)}
+                          r={Math.max(3, Math.min(6, 2.8 + (fp.bigTradeVol / Math.max(chart.maxVol, 1)) * 3.2))}
+                          fill={fp.bigTradeSide === 'BUY' ? '#10B981' : '#EF4444'}
+                          fillOpacity="0.28"
+                          stroke={fp.bigTradeSide === 'BUY' ? '#10B981' : '#EF4444'}
+                          strokeWidth="1"
+                        />
+                      )}
+                      {showArrows && fp.barType !== 'NEUTRAL' && (
+                        <text
+                          x={candleCx}
+                          y={fp.barType === 'PUSH_UP' || fp.barType === 'BREAK_UP' ? highY - 4 : lowY + 9}
+                          textAnchor="middle"
+                          fill={BAR_CLASS_META[fp.barType].color}
+                          className="font-mono text-[7px] font-bold"
+                        >
+                          {fp.barType === 'PUSH_UP' ? '↑' : fp.barType === 'PUSH_DOWN' ? '↓' : fp.barType === 'BREAK_UP' || fp.barType === 'BREAK_DOWN' ? '◆' : '■'}
+                        </text>
+                      )}
+                    </g>
+                  )}
+
                   {/* Cluster frame */}
                   <rect
                     x={colX}
@@ -736,7 +876,10 @@ export function CandlestickChart({
                     // Highest price at top
                     const rowY = startY + (fp.cells.length - 1 - r) * cellH;
                     const isBuyDom = cell.delta >= 0;
-                    const intensity = 0.14 + (cell.total / maxCellVol) * 0.56;
+                    const intensity =
+                      cell.stackedBuy || cell.stackedSell
+                        ? 0.42 + (cell.total / maxCellVol) * 0.48
+                        : 0.14 + (cell.total / maxCellVol) * 0.54;
                     const fill = cell.buyImbalance
                       ? '#059669'
                       : cell.sellImbalance
@@ -749,21 +892,29 @@ export function CandlestickChart({
                       <g key={`cl-${i}-${r}`}>
                         <rect
                           x={colX + 1.5}
-                          y={rowY + 0.8}
-                          width={colW - 3}
-                          height={Math.max(4, cellH - 1.6)}
+                          y={rowY + 0.6}
+                          width={Math.max(2, colW - 3)}
+                          height={Math.max(4, cellH - 1.2)}
                           rx="1.5"
                           fill={fill}
                           fillOpacity={intensity}
-                          stroke={cell.isPoc ? '#F59E0B' : 'none'}
-                          strokeWidth={cell.isPoc ? 1.25 : 0}
+                          stroke={
+                            cell.isPoc
+                              ? '#F59E0B'
+                              : cell.stackedBuy
+                                ? '#34D399'
+                                : cell.stackedSell
+                                  ? '#FB7185'
+                                  : 'none'
+                          }
+                          strokeWidth={cell.isPoc ? 1.25 : cell.stackedBuy || cell.stackedSell ? 0.9 : 0}
                         />
-                        {cellH >= 8.5 && (
+                        {cellH >= 7.1 && colW >= 20 && (
                           <text
                             x={colX + colW / 2}
-                            y={rowY + cellH / 2 + 2.4}
+                            y={rowY + cellH / 2 + 2.1}
                             textAnchor="middle"
-                            className="font-mono text-[5.8px] font-bold fill-slate-900 dark:fill-white tabular-nums"
+                            className={`font-mono font-bold fill-slate-900 dark:fill-white tabular-nums ${isBoth ? 'text-[4.6px]' : 'text-[5.4px]'}`}
                           >
                             {formatCompactUsd(cell.bid).replace('$', '')}×{formatCompactUsd(cell.ask).replace('$', '')}
                           </text>
@@ -771,6 +922,35 @@ export function CandlestickChart({
                       </g>
                     );
                   })}
+
+                  {/* Stacked Imbalance / Unfinished Auction / Trap header badge */}
+                  {(fp.stackedBuyImbalances >= 3 || fp.stackedSellImbalances >= 3 || fp.trappedBuyers || fp.trappedSellers) && (
+                    <text
+                      x={colX + colW / 2}
+                      y={Math.max(chart.padTop - 3, startY - 3)}
+                      textAnchor="middle"
+                      fill={
+                        fp.trappedSellers || fp.stackedBuyImbalances >= 3
+                          ? '#10B981'
+                          : '#EF4444'
+                      }
+                      className="font-mono text-[5.8px] font-bold"
+                    >
+                      {fp.stackedBuyImbalances >= 3
+                        ? `${fp.stackedBuyImbalances}×↑`
+                        : fp.stackedSellImbalances >= 3
+                          ? `${fp.stackedSellImbalances}×↓`
+                          : fp.trappedSellers
+                            ? 'TRAP↑'
+                            : 'TRAP↓'}
+                    </text>
+                  )}
+                  {fp.unfinishedHigh && (
+                    <circle cx={colX + colW - 3} cy={startY + 2} r="2" fill="#F59E0B" />
+                  )}
+                  {fp.unfinishedLow && (
+                    <circle cx={colX + colW - 3} cy={startY + totalH - 2} r="2" fill="#F59E0B" />
+                  )}
 
                   {/* Cluster net delta badge right below footprint bar */}
                   <text
@@ -786,6 +966,19 @@ export function CandlestickChart({
                 </g>
               );
             })}
+
+          {/* Session VWAP Institutional Overlay */}
+          {showVwap && chart.vwapPath && (
+            <path
+              d={chart.vwapPath}
+              fill="none"
+              stroke="#06B6D4"
+              strokeWidth="1.35"
+              strokeDasharray="4 3"
+              opacity="0.86"
+              className="pointer-events-none"
+            />
+          )}
 
           {/* EMA-9 Trend Line */}
           {showEma && (
@@ -824,7 +1017,7 @@ export function CandlestickChart({
           )}
 
           {/* Simulated AI Entry / Exit Triangle Markers */}
-          {chartMode === 'candles' &&
+          {(chartMode === 'candles' || chartMode === 'both') &&
             token.markers.map((marker) => {
               const idx = Math.max(0, Math.min(visibleCandles.length - 1, marker.candleIndex));
               const candle = visibleCandles[idx];

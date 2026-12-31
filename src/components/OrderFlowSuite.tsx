@@ -18,6 +18,7 @@ import type { OrderBookSnapshot, RealTrade, Timeframe, TokenCandidate } from '..
 import { formatCompactUsd, formatPrice } from '../utils/formatters';
 import {
   buildFootprintBars,
+  computeFootprintTelemetry,
   computeIndicators,
   detectFvgZones,
   extractOrderFlowSignals,
@@ -59,12 +60,13 @@ export function OrderFlowSuite({
 
   const candles = token.candles[timeframe] ?? [];
 
-  const { indicators, signals, latestDelta, latestCvd, avgTradeUsd } = useMemo(() => {
-    const fp = buildFootprintBars(candles, realTrades, 6);
+  const { indicators, signals, telemetry, latestDelta, latestCvd, avgTradeUsd } = useMemo(() => {
+    const fp = buildFootprintBars(candles, realTrades, 8);
     const ind = computeIndicators(candles, fp, cvdMode);
     const gosha = runGoshaAnalyzer(fp, ind, 5, 1.05);
     const fvgs = detectFvgZones(candles);
     const sigs = extractOrderFlowSignals(fp, ind, gosha, fvgs);
+    const tel = computeFootprintTelemetry(fp, ind);
     const last = ind[ind.length - 1];
     const avg =
       realTrades.length > 0
@@ -73,6 +75,7 @@ export function OrderFlowSuite({
     return {
       indicators: ind,
       signals: sigs,
+      telemetry: tel,
       latestDelta: last?.delta ?? 0,
       latestCvd: last?.cvd ?? 0,
       avgTradeUsd: avg,
@@ -123,12 +126,27 @@ export function OrderFlowSuite({
           </div>
         </div>
 
-        <div className="flex items-center gap-4 text-[10.5px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mb-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[10.5px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mb-2 shrink-0">
           <span>
             Bar Δ{' '}
             <strong className={latestDelta >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
               {latestDelta >= 0 ? '+' : '-'}
               {formatCompactUsd(Math.abs(latestDelta)).replace('$', '')}
+            </strong>
+          </span>
+          <span>
+            ΔZ{' '}
+            <strong
+              className={
+                telemetry.deltaZ >= 1.2
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : telemetry.deltaZ <= -1.2
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-slate-900 dark:text-slate-100'
+              }
+            >
+              {telemetry.deltaZ >= 0 ? '+' : ''}
+              {telemetry.deltaZ.toFixed(1)}
             </strong>
           </span>
           <span>
@@ -139,8 +157,57 @@ export function OrderFlowSuite({
             </strong>
           </span>
           <span>
+            VWAP{' '}
+            <strong className="text-cyan-600 dark:text-cyan-400">
+              {telemetry.vwapDistPct >= 0 ? '+' : ''}
+              {telemetry.vwapDistPct.toFixed(2)}%
+            </strong>
+          </span>
+          <span>
             RSI <strong className="text-slate-900 dark:text-slate-100">{indicators[indicators.length - 1]?.rsi.toFixed(1) ?? '—'}</strong>
           </span>
+          {typeof token.openInterestUsd === 'number' && token.openInterestUsd > 0 && (
+            <span title={`Live Perp OI (${token.perpSource ?? 'Bybit/OKX'})`}>
+              OI <strong className="text-slate-900 dark:text-slate-100">{formatCompactUsd(token.openInterestUsd)}</strong>
+              {typeof token.oiChangePct === 'number' && Math.abs(token.oiChangePct) >= 0.01 && (
+                <span className={token.oiChangePct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                  {' '}({token.oiChangePct >= 0 ? '+' : ''}{token.oiChangePct.toFixed(2)}%)
+                </span>
+              )}
+            </span>
+          )}
+          {typeof token.fundingRatePct === 'number' && Number.isFinite(token.fundingRatePct) && (
+            <span title="Perpetual Funding Rate">
+              Fund{' '}
+              <strong className={token.fundingRatePct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                {token.fundingRatePct >= 0 ? '+' : ''}{token.fundingRatePct.toFixed(4)}%
+              </strong>
+            </span>
+          )}
+          {typeof token.perpCvdUsd === 'number' && Math.abs(token.perpCvdUsd) > 0 && (
+            <span title="60m Rolling Perpetual Futures CVD">
+              pCVD{' '}
+              <strong className={token.perpCvdUsd >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                {token.perpCvdUsd >= 0 ? '+' : '-'}{formatCompactUsd(Math.abs(token.perpCvdUsd)).replace('$', '')}
+              </strong>
+            </span>
+          )}
+          {telemetry.stackedCount >= 2 && (
+            <span
+              className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                telemetry.stackedSide === 'BUY'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                  : 'bg-rose-500/15 text-rose-700 dark:text-rose-400'
+              }`}
+            >
+              {telemetry.stackedCount}× {telemetry.stackedSide}
+            </span>
+          )}
+          {telemetry.trappedSide !== 'NONE' && (
+            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300">
+              TRAPPED {telemetry.trappedSide}
+            </span>
+          )}
           {oscTab === 'cvd' && (
             <button
               type="button"
@@ -151,7 +218,12 @@ export function OrderFlowSuite({
               {cvdMode === 'session' ? 'Session' : '12-bar'}
             </button>
           )}
-          <span className="ml-auto text-[10px] text-slate-400">{token.exchangeLabel} · {timeframe}</span>
+          <span
+            className="ml-auto text-[10px] text-slate-400"
+            title="Live tick-recorded footprint bars vs total candles"
+          >
+            Ticks {telemetry.realPrintBars}/{telemetry.totalBars} · POC {telemetry.pocTrend === 'STEPPING_UP' ? '↑' : telemetry.pocTrend === 'STEPPING_DOWN' ? '↓' : '≈'}
+          </span>
         </div>
 
         <div className="flex-1 min-h-[168px] w-full">

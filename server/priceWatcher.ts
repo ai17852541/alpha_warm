@@ -1,9 +1,11 @@
 import type { PersistedSignal, SignalStore } from './signalStore.ts';
 import { formatLifecycleReply, type TelegramQueue } from './telegramQueue.ts';
 
+export type WsMode = 'custom' | 'binance' | 'bybit' | 'okx' | 'rest-fallback';
+
 export interface WatcherHealth {
   wsConnected: boolean;
-  wsMode: 'custom' | 'binance' | 'rest-fallback';
+  wsMode: WsMode;
   wsStreams: string[];
   lastTickAt: number | null;
   lastFallbackPollAt: number | null;
@@ -18,7 +20,7 @@ export interface PriceSample {
   source: 'ws' | 'rest' | 'dexscreener' | 'manual';
 }
 
-const KNOWN_BINANCE_STREAMS = new Set([
+const KNOWN_STREAM_PAIRS = new Set([
   'BTCUSDT',
   'ETHUSDT',
   'SOLUSDT',
@@ -37,6 +39,14 @@ const KNOWN_BINANCE_STREAMS = new Set([
   'TONUSDT',
 ]);
 
+type WsProviderKind = 'binance-vision' | 'okx' | 'bybit' | 'binance-443';
+const WS_PROVIDER_ORDER: WsProviderKind[] = [
+  'binance-vision',
+  'okx',
+  'bybit',
+  'binance-443',
+];
+
 function formatPriceWatch(p: number): string {
   if (!Number.isFinite(p) || p <= 0) return '$0';
   if (p >= 1000) return `$${p.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -49,6 +59,12 @@ function normalizePairKey(ticker: string, quoteTicker: string): string {
   return `${ticker.toUpperCase().replace(/[^A-Z0-9]/g, '')}${quoteTicker.toUpperCase().replace(/[^A-Z0-9]/g, '')}`;
 }
 
+function toOkxInstId(pairKey: string): string {
+  if (pairKey.endsWith('USDT')) return `${pairKey.slice(0, -4)}-USDT`;
+  if (pairKey.endsWith('USDC')) return `${pairKey.slice(0, -4)}-USDC`;
+  return pairKey;
+}
+
 function isAllowedWsUrl(urlStr: string): boolean {
   try {
     const u = new URL(urlStr);
@@ -59,8 +75,9 @@ function isAllowedWsUrl(urlStr: string): boolean {
 }
 
 /**
- * Deterministic price watcher:
- * 1. Connects to WS_PROVIDER_URL (if configured) or Binance combined miniTicker WebSocket.
+ * Deterministic price watcher with geo-block failover:
+ * 1. Connects to WS_PROVIDER_URL (if set) or rotates across non-geoblocked WS feeds:
+ *    Binance Vision -> OKX Public WS -> Bybit Spot WS -> Binance Port 443.
  * 2. Falls back to REST market cache + DexScreener for non-USDT/DEX tokens or during WS reconnects.
  * 3. Evaluates PENDING -> ACTIVE (EP) strictly before ACTIVE -> CLOSED (TP/SL),
  *    logging ambiguity warnings when a single candle/wick touches both EP and TP/SL.
@@ -73,10 +90,14 @@ export class PriceWatcher {
 
   private ws: WebSocket | null = null;
   private wsConnected = false;
-  private wsMode: 'custom' | 'binance' | 'rest-fallback' = 'rest-fallback';
+  private wsMode: WsMode = 'rest-fallback';
+  private wsProviderIdx = 0;
+  private consecutiveOpenFailures = 0;
   private activeStreams: string[] = [];
+  private activePairs = new Set<string>();
   private reconnectTimer: NodeJS.Timeout | null = null;
   private fallbackTimer: NodeJS.Timeout | null = null;
+  private pingTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
   private stopped = false;
 
@@ -117,6 +138,10 @@ export class PriceWatcher {
       clearInterval(this.fallbackTimer);
       this.fallbackTimer = null;
     }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
     if (this.ws) {
       try {
         this.ws.close();
@@ -141,12 +166,11 @@ export class PriceWatcher {
 
   public syncStreams(): void {
     if (this.stopped || this.wsMode === 'custom') return;
-    const desired = this.getDesiredBinanceStreams();
-    const currentSet = new Set(this.activeStreams);
-    const hasNew = desired.some((s) => !currentSet.has(s));
+    const desiredPairs = this.getDesiredPairs();
+    const hasNew = desiredPairs.some((p) => !this.activePairs.has(p));
     if (!hasNew) return;
 
-    this.activeStreams = desired;
+    this.activePairs = new Set(desiredPairs);
     if (this.ws) {
       try {
         this.ws.close();
@@ -158,47 +182,142 @@ export class PriceWatcher {
     }
   }
 
-  private getDesiredBinanceStreams(): string[] {
-    const streams = new Set<string>(['btcusdt@miniTicker', 'ethusdt@miniTicker', 'solusdt@miniTicker']);
+  private getDesiredPairs(): string[] {
+    const pairs = new Set<string>(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
     const open = this.store.listOpenSignals();
     for (const sig of open) {
       const pairKey = normalizePairKey(sig.ticker, sig.quote_ticker);
-      if (KNOWN_BINANCE_STREAMS.has(pairKey)) {
-        streams.add(`${pairKey.toLowerCase()}@miniTicker`);
+      if (KNOWN_STREAM_PAIRS.has(pairKey)) {
+        pairs.add(pairKey);
       }
     }
-    return Array.from(streams).slice(0, 16);
+    return Array.from(pairs).slice(0, 16);
   }
 
   private connectWs(): void {
     if (this.stopped) return;
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+
     const customUrl = process.env.WS_PROVIDER_URL?.trim() ?? '';
+    const pairs = this.getDesiredPairs();
+    this.activePairs = new Set(pairs);
+    const streams = pairs.map((p) => `${p.toLowerCase()}@miniTicker`);
+    const provider = WS_PROVIDER_ORDER[this.wsProviderIdx % WS_PROVIDER_ORDER.length];
+
     let wsUrl = '';
     if (customUrl && isAllowedWsUrl(customUrl)) {
       wsUrl = customUrl;
       this.wsMode = 'custom';
       this.activeStreams = ['custom-feed'];
-    } else {
-      const streams = this.getDesiredBinanceStreams();
+    } else if (provider === 'binance-vision') {
       this.activeStreams = streams;
-      wsUrl = `wss://stream.binance.com:9443/stream?streams=${streams.join('/')}`;
+      wsUrl = `wss://data-stream.binance.vision/stream?streams=${streams.join('/')}`;
+      this.wsMode = 'binance';
+    } else if (provider === 'okx') {
+      this.activeStreams = pairs.map(toOkxInstId);
+      wsUrl = 'wss://ws.okx.com:8443/ws/v5/public';
+      this.wsMode = 'okx';
+    } else if (provider === 'bybit') {
+      this.activeStreams = pairs.map((p) => `tickers.${p}`);
+      wsUrl = 'wss://stream.bybit.com/v5/public/spot';
+      this.wsMode = 'bybit';
+    } else {
+      this.activeStreams = streams;
+      wsUrl = `wss://stream.binance.com:443/stream?streams=${streams.join('/')}`;
       this.wsMode = 'binance';
     }
 
+    let didOpen = false;
     try {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
 
       ws.addEventListener('open', () => {
+        didOpen = true;
         this.wsConnected = true;
         this.reconnectAttempts = 0;
+        this.consecutiveOpenFailures = 0;
+
+        if (!customUrl) {
+          if (provider === 'okx') {
+            ws.send(
+              JSON.stringify({
+                op: 'subscribe',
+                args: pairs.map((p) => ({ channel: 'tickers', instId: toOkxInstId(p) })),
+              })
+            );
+            this.pingTimer = setInterval(() => {
+              if (ws.readyState === WebSocket.OPEN) ws.send('ping');
+            }, 22_000);
+            this.pingTimer.unref();
+          } else if (provider === 'bybit') {
+            ws.send(
+              JSON.stringify({
+                op: 'subscribe',
+                args: pairs.map((p) => `tickers.${p}`),
+              })
+            );
+            this.pingTimer = setInterval(() => {
+              if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ op: 'ping' }));
+            }, 20_000);
+            this.pingTimer.unref();
+          }
+        }
+
         this.onEvent?.(`Price watcher connected (${this.wsMode} WS · ${this.activeStreams.length} streams)`);
       });
 
       ws.addEventListener('message', (event) => {
+        const rawText = String(event.data);
+        if (rawText === 'pong') return;
+
         try {
-          const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
-          // Binance combined stream format: { stream, data: { s, c, h, l } }
+          const parsed = JSON.parse(rawText) as Record<string, unknown>;
+
+          // OKX format: { arg: { channel: 'tickers', instId }, data: [{ instId, last, high24h, low24h }] }
+          if (
+            parsed.arg &&
+            typeof parsed.arg === 'object' &&
+            Array.isArray(parsed.data) &&
+            (parsed.arg as { channel?: string }).channel === 'tickers'
+          ) {
+            for (const item of parsed.data as Array<{ instId?: string; last?: string; high24h?: string; low24h?: string }>) {
+              const sym = String(item.instId ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+              const price = Number(item.last);
+              if (!sym || !Number.isFinite(price) || price <= 0) continue;
+              const high = item.high24h !== undefined ? Number(item.high24h) : undefined;
+              const low = item.low24h !== undefined ? Number(item.low24h) : undefined;
+              this.dispatchWsTick(sym, price, high, low);
+            }
+            return;
+          }
+
+          // Bybit format: { topic: 'tickers.BTCUSDT', data: { symbol, lastPrice, highPrice24h, lowPrice24h } }
+          if (
+            typeof parsed.topic === 'string' &&
+            parsed.topic.startsWith('tickers.') &&
+            parsed.data &&
+            typeof parsed.data === 'object'
+          ) {
+            const d = parsed.data as {
+              symbol?: string;
+              lastPrice?: string;
+              highPrice24h?: string;
+              lowPrice24h?: string;
+            };
+            const sym = String(d.symbol ?? parsed.topic.slice(8)).toUpperCase().replace(/[^A-Z0-9]/g, '');
+            const price = Number(d.lastPrice);
+            if (!sym || !Number.isFinite(price) || price <= 0) return;
+            const high = d.highPrice24h !== undefined ? Number(d.highPrice24h) : undefined;
+            const low = d.lowPrice24h !== undefined ? Number(d.lowPrice24h) : undefined;
+            this.dispatchWsTick(sym, price, high, low);
+            return;
+          }
+
+          // Binance / custom feed format: { stream, data: { s, c, h, l } }
           const payload = (parsed.data ?? parsed) as {
             s?: string;
             symbol?: string;
@@ -214,15 +333,7 @@ export class PriceWatcher {
 
           const high = payload.h !== undefined ? Number(payload.h) : undefined;
           const low = payload.l !== undefined ? Number(payload.l) : undefined;
-          this.lastWsTickBySymbol.set(sym, Date.now());
-          this.lastTickAt = Date.now();
-          void this.evaluateMatchingSignals({
-            symbol: sym,
-            price,
-            high: high && Number.isFinite(high) ? high : undefined,
-            low: low && Number.isFinite(low) ? low : undefined,
-            source: 'ws',
-          });
+          this.dispatchWsTick(sym, price, high, low);
         } catch {
           // Ignore malformed WS frame
         }
@@ -230,6 +341,14 @@ export class PriceWatcher {
 
       ws.addEventListener('close', () => {
         this.wsConnected = false;
+        if (this.pingTimer) {
+          clearInterval(this.pingTimer);
+          this.pingTimer = null;
+        }
+        if (!didOpen && !customUrl) {
+          this.consecutiveOpenFailures += 1;
+          this.wsProviderIdx = (this.wsProviderIdx + 1) % WS_PROVIDER_ORDER.length;
+        }
         this.scheduleReconnect();
       });
 
@@ -243,14 +362,33 @@ export class PriceWatcher {
       });
     } catch {
       this.wsConnected = false;
+      if (!customUrl) {
+        this.consecutiveOpenFailures += 1;
+        this.wsProviderIdx = (this.wsProviderIdx + 1) % WS_PROVIDER_ORDER.length;
+      }
       this.scheduleReconnect();
     }
   }
 
+  private dispatchWsTick(sym: string, price: number, high?: number, low?: number): void {
+    this.lastWsTickBySymbol.set(sym, Date.now());
+    this.lastTickAt = Date.now();
+    void this.evaluateMatchingSignals({
+      symbol: sym,
+      price,
+      high: high && Number.isFinite(high) ? high : undefined,
+      low: low && Number.isFinite(low) ? low : undefined,
+      source: 'ws',
+    });
+  }
+
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
-    this.reconnectAttempts = Math.min(8, this.reconnectAttempts + 1);
-    const delayMs = Math.min(30_000, 1500 * Math.pow(2, this.reconnectAttempts - 1));
+    // Rotate quickly through alternative WS providers on policy/network block before exponential backoff
+    const delayMs =
+      this.consecutiveOpenFailures > 0 && this.consecutiveOpenFailures < WS_PROVIDER_ORDER.length
+        ? 600
+        : Math.min(30_000, 1500 * Math.pow(2, Math.min(8, ++this.reconnectAttempts) - 1));
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connectWs();

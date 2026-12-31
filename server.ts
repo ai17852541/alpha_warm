@@ -1,8 +1,10 @@
 import express, { type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { FootprintRecorder } from './server/footprintRecorder.ts';
 import { PriceWatcher } from './server/priceWatcher.ts';
 import { SignalStore, type CloseReason } from './server/signalStore.ts';
 import {
@@ -15,6 +17,7 @@ import {
   buildFootprintBars,
   computeAutoLeverage,
   computeDivergenceMatrix,
+  computeFootprintTelemetry,
   computeIndicators,
   DEFAULT_SIGNAL_SL_PCT,
   DEFAULT_SIGNAL_TP_PCT,
@@ -85,6 +88,9 @@ interface RawMarket {
   sells1h?: number;
   openInterestUsd?: number;
   fundingRatePct?: number;
+  oiChangePct?: number;
+  perpCvdUsd?: number;
+  perpSource?: string;
   pairCreatedAt?: number;
   dexUrl?: string;
   updatedAt: number;
@@ -117,6 +123,19 @@ interface NormalizedBookLevel {
   sizeUsd: number;
   cumulative: number;
   side: 'ask' | 'bid';
+}
+
+interface NormalizedOrderBook {
+  supported: boolean;
+  source: string;
+  reason?: string;
+  asks: NormalizedBookLevel[];
+  bids: NormalizedBookLevel[];
+  spread: number;
+  spreadPct: number;
+  imbalancePct: number;
+  maxCumulative: number;
+  updatedAt: number;
 }
 
 interface CacheEntry<T> {
@@ -206,34 +225,140 @@ function sanitizeSymbol(raw: unknown): string {
   return trimmed;
 }
 
+class ExchangeHttpError extends Error {
+  public readonly status: number;
+  constructor(status: number, message?: string) {
+    super(message ?? `HTTP ${status}`);
+    this.status = status;
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 6500): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
-      Accept: 'application/json',
-      'User-Agent': 'AlphaSwarmTerminal/1.0',
+      Accept: 'application/json, text/plain, */*',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'User-Agent':
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       ...(init?.headers ?? {}),
     },
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+    throw new ExchangeHttpError(res.status, `HTTP ${res.status}`);
   }
   return (await res.json()) as T;
 }
 
-const BINANCE_BASES = ['https://data-api.binance.vision', 'https://api.binance.com'];
+function normalizeCustomBaseUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    return u.origin + u.pathname.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
 
-async function fetchBinanceJson<T>(pathAndQuery: string): Promise<T> {
+const EXCHANGE_RELAY_BASE = normalizeCustomBaseUrl(process.env.EXCHANGE_RELAY_URL);
+
+const BINANCE_BASES = [
+  normalizeCustomBaseUrl(process.env.BINANCE_API_BASE),
+  EXCHANGE_RELAY_BASE ? `${EXCHANGE_RELAY_BASE}/binance` : null,
+  'https://data-api.binance.vision',
+  'https://api-gcp.binance.com',
+  'https://api1.binance.com',
+  'https://api2.binance.com',
+  'https://api3.binance.com',
+  'https://api4.binance.com',
+  'https://api.binance.com',
+].filter((x): x is string => Boolean(x));
+
+const BYBIT_BASES = [
+  normalizeCustomBaseUrl(process.env.BYBIT_API_BASE),
+  EXCHANGE_RELAY_BASE ? `${EXCHANGE_RELAY_BASE}/bybit` : null,
+  'https://api.bytick.com',
+  'https://api.bybit.nl',
+  'https://api.bybit.kz',
+  'https://api.bybit.com',
+].filter((x): x is string => Boolean(x));
+
+const mirrorCooldownUntil = new Map<string, number>();
+const preferredMirrorByExchange = new Map<'binance' | 'bybit', string>();
+const lastExchangeKeepAliveAt = new Map<'binance' | 'bybit', number>();
+const MIRROR_BLOCK_COOLDOWN_MS = 5 * 60_000;
+
+async function fetchWithMirrorRotation<T>(
+  exchange: 'binance' | 'bybit',
+  bases: string[],
+  pathAndQuery: string,
+  timeoutMs = 3800
+): Promise<T> {
+  const now = Date.now();
+  const preferred = preferredMirrorByExchange.get(exchange);
+  const ordered = preferred && bases.includes(preferred)
+    ? [preferred, ...bases.filter((b) => b !== preferred)]
+    : bases;
+
+  const activeBases = ordered.filter((b) => (mirrorCooldownUntil.get(b) ?? 0) <= now);
+  const candidates = activeBases.length > 0 ? activeBases : ordered;
+
   let lastErr: unknown;
-  for (const base of BINANCE_BASES) {
+  for (const base of candidates) {
     try {
-      return await fetchJson<T>(`${base}${pathAndQuery}`);
+      const data = await fetchJson<T>(`${base}${pathAndQuery}`, undefined, timeoutMs);
+      preferredMirrorByExchange.set(exchange, base);
+      mirrorCooldownUntil.delete(base);
+      return data;
     } catch (err) {
       lastErr = err;
+      const status = err instanceof ExchangeHttpError ? err.status : 0;
+      if (status === 403 || status === 418 || status === 429 || status === 451 || status === 0) {
+        mirrorCooldownUntil.set(base, Date.now() + MIRROR_BLOCK_COOLDOWN_MS);
+      }
     }
   }
-  throw lastErr ?? new Error('Binance unavailable');
+  throw lastErr ?? new Error(`${exchange} mirrors unavailable`);
+}
+
+async function fetchBinanceJson<T>(pathAndQuery: string, timeoutMs = 3800): Promise<T> {
+  return fetchWithMirrorRotation<T>('binance', BINANCE_BASES, pathAndQuery, timeoutMs);
+}
+
+async function fetchBybitJson<T>(pathAndQuery: string, timeoutMs = 3800): Promise<T> {
+  return fetchWithMirrorRotation<T>('bybit', BYBIT_BASES, pathAndQuery, timeoutMs);
+}
+
+type RelayPeer = 'okx' | 'bitget' | 'gate' | 'kucoin' | 'mexc';
+const RELAY_PEERS: RelayPeer[] = ['okx', 'bitget', 'gate', 'kucoin', 'mexc'];
+
+function parseSpotSymbol(symbol: string): { base: string; quote: string } {
+  const clean = symbol.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (clean.includes('-')) {
+    const [b, q] = clean.split('-');
+    return { base: b || 'BTC', quote: q || 'USDT' };
+  }
+  if (clean.includes('_')) {
+    const [b, q] = clean.split('_');
+    return { base: b || 'BTC', quote: q || 'USDT' };
+  }
+  for (const q of ['USDT', 'USDC', 'USD', 'BTC', 'ETH']) {
+    if (clean.endsWith(q) && clean.length > q.length) {
+      return { base: clean.slice(0, -q.length), quote: q };
+    }
+  }
+  return { base: clean || 'BTC', quote: 'USDT' };
+}
+
+function toPeerSymbol(symbol: string, peer: RelayPeer): string {
+  const { base, quote } = parseSpotSymbol(symbol);
+  if (peer === 'okx' || peer === 'kucoin') return `${base}-${quote}`;
+  if (peer === 'gate') return `${base}_${quote}`;
+  return `${base}${quote}`;
 }
 
 const CEX_TARGET_BASES = ['BTC', 'ETH', 'SOL', 'BNB', 'ARB', 'DOGE', 'LINK', 'AVAX', 'SUI', 'PEPE', 'UNI', 'XRP'];
@@ -363,7 +488,7 @@ async function loadCoinbaseMarkets(): Promise<{ markets: RawMarket[]; health: Ex
 async function loadBybitMarkets(): Promise<{ markets: RawMarket[]; health: ExchangeHealth }> {
   const started = Date.now();
   try {
-    const res = await fetchJson<{
+    const res = await fetchBybitJson<{
       result?: {
         list?: Array<{
           symbol: string;
@@ -374,7 +499,7 @@ async function loadBybitMarkets(): Promise<{ markets: RawMarket[]; health: Excha
           lowPrice24h: string;
         }>;
       };
-    }>('https://api.bybit.com/v5/market/tickers?category=spot');
+    }>('/v5/market/tickers?category=spot', 8500);
 
     const want = new Set(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'ARBUSDT', 'SUIUSDT', 'DOGEUSDT', 'LINKUSDT']);
     const markets: RawMarket[] = (res.result?.list ?? [])
@@ -995,18 +1120,30 @@ async function fetchCandlesForExchange(
   const limit = 48;
   switch (exchange) {
     case 'binance': {
-      const data = await fetchBinanceJson<Array<[number, string, string, string, string, string]>>(
-        `/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${timeframe}&limit=${limit}`
-      );
-      return data.map((k) => ({
-        timestamp: k[0],
-        time: formatHHMM(k[0]),
-        open: Number(k[1]),
-        high: Number(k[2]),
-        low: Number(k[3]),
-        close: Number(k[4]),
-        volume: Number(k[5]) * Number(k[4]),
-      }));
+      try {
+        const data = await fetchBinanceJson<Array<[number, string, string, string, string, string]>>(
+          `/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${timeframe}&limit=${limit}`
+        );
+        return data.map((k) => ({
+          timestamp: k[0],
+          time: formatHHMM(k[0]),
+          open: Number(k[1]),
+          high: Number(k[2]),
+          low: Number(k[3]),
+          close: Number(k[4]),
+          volume: Number(k[5]) * Number(k[4]),
+        }));
+      } catch (err) {
+        for (const peer of RELAY_PEERS) {
+          try {
+            const candles = await fetchCandlesForExchange(peer, toPeerSymbol(symbol, peer), timeframe, chain);
+            if (candles.length > 0) return candles;
+          } catch {
+            // Try next live CEX peer
+          }
+        }
+        throw err;
+      }
     }
     case 'mexc': {
       const tfMap: Record<Timeframe, string> = { '1m': '1m', '5m': '5m', '15m': '15m', '1h': '60m' };
@@ -1043,20 +1180,34 @@ async function fetchCandlesForExchange(
     }
     case 'bybit': {
       const tfMap: Record<Timeframe, string> = { '1m': '1', '5m': '5', '15m': '15', '1h': '60' };
-      const res = await fetchJson<{ result?: { list?: Array<[string, string, string, string, string, string, string]> } }>(
-        `https://api.bybit.com/v5/market/kline?category=spot&symbol=${encodeURIComponent(symbol)}&interval=${tfMap[timeframe]}&limit=${limit}`
-      );
-      return (res.result?.list ?? [])
-        .reverse()
-        .map((k) => ({
-          timestamp: Number(k[0]),
-          time: formatHHMM(Number(k[0])),
-          open: Number(k[1]),
-          high: Number(k[2]),
-          low: Number(k[3]),
-          close: Number(k[4]),
-          volume: Number(k[6]) || Number(k[5]) * Number(k[4]),
-        }));
+      try {
+        const res = await fetchBybitJson<{ result?: { list?: Array<[string, string, string, string, string, string, string]> } }>(
+          `/v5/market/kline?category=spot&symbol=${encodeURIComponent(symbol)}&interval=${tfMap[timeframe]}&limit=${limit}`
+        );
+        const rows = (res.result?.list ?? [])
+          .reverse()
+          .map((k) => ({
+            timestamp: Number(k[0]),
+            time: formatHHMM(Number(k[0])),
+            open: Number(k[1]),
+            high: Number(k[2]),
+            low: Number(k[3]),
+            close: Number(k[4]),
+            volume: Number(k[6]) || Number(k[5]) * Number(k[4]),
+          }));
+        if (rows.length > 0) return rows;
+        throw new Error('Bybit empty klines');
+      } catch (err) {
+        for (const peer of RELAY_PEERS) {
+          try {
+            const candles = await fetchCandlesForExchange(peer, toPeerSymbol(symbol, peer), timeframe, chain);
+            if (candles.length > 0) return candles;
+          } catch {
+            // Try next live CEX peer
+          }
+        }
+        throw err;
+      }
     }
     case 'okx': {
       const tfMap: Record<Timeframe, string> = { '1m': '1m', '5m': '5m', '15m': '15m', '1h': '1H' };
@@ -1192,7 +1343,7 @@ function normalizeBook(
   rawAsks: Array<{ price: number; size: number }>,
   rawBids: Array<{ price: number; size: number }>,
   source: string
-) {
+): NormalizedOrderBook {
   const cleanAsks = rawAsks
     .filter((a) => Number.isFinite(a.price) && a.price > 0 && Number.isFinite(a.size) && a.size > 0)
     .sort((a, b) => a.price - b.price)
@@ -1239,17 +1390,29 @@ function normalizeBook(
   };
 }
 
-async function fetchOrderBookForExchange(exchange: ExchangeId, symbol: string) {
+async function fetchOrderBookForExchange(exchange: ExchangeId, symbol: string): Promise<NormalizedOrderBook> {
   switch (exchange) {
     case 'binance': {
-      const d = await fetchBinanceJson<{ asks: [string, string][]; bids: [string, string][] }>(
-        `/api/v3/depth?symbol=${encodeURIComponent(symbol)}&limit=15`
-      );
-      return normalizeBook(
-        d.asks.map(([p, s]) => ({ price: Number(p), size: Number(s) })),
-        d.bids.map(([p, s]) => ({ price: Number(p), size: Number(s) })),
-        'Binance L2'
-      );
+      try {
+        const d = await fetchBinanceJson<{ asks: [string, string][]; bids: [string, string][] }>(
+          `/api/v3/depth?symbol=${encodeURIComponent(symbol)}&limit=15`
+        );
+        return normalizeBook(
+          d.asks.map(([p, s]) => ({ price: Number(p), size: Number(s) })),
+          d.bids.map(([p, s]) => ({ price: Number(p), size: Number(s) })),
+          'Binance L2'
+        );
+      } catch (err) {
+        for (const peer of RELAY_PEERS) {
+          try {
+            const book = await fetchOrderBookForExchange(peer, toPeerSymbol(symbol, peer));
+            if (book.supported) return { ...book, source: `Binance (${peer.toUpperCase()} Relay)` };
+          } catch {
+            // Try next live CEX peer
+          }
+        }
+        throw err;
+      }
     }
     case 'mexc': {
       const d = await fetchJson<{ asks: [string, string][]; bids: [string, string][] }>(
@@ -1272,14 +1435,28 @@ async function fetchOrderBookForExchange(exchange: ExchangeId, symbol: string) {
       );
     }
     case 'bybit': {
-      const res = await fetchJson<{ result?: { a?: [string, string][]; b?: [string, string][] } }>(
-        `https://api.bybit.com/v5/market/orderbook?category=spot&symbol=${encodeURIComponent(symbol)}&limit=15`
-      );
-      return normalizeBook(
-        (res.result?.a ?? []).map(([p, s]) => ({ price: Number(p), size: Number(s) })),
-        (res.result?.b ?? []).map(([p, s]) => ({ price: Number(p), size: Number(s) })),
-        'Bybit L2'
-      );
+      try {
+        const res = await fetchBybitJson<{ result?: { a?: [string, string][]; b?: [string, string][] } }>(
+          `/v5/market/orderbook?category=spot&symbol=${encodeURIComponent(symbol)}&limit=15`
+        );
+        const book = normalizeBook(
+          (res.result?.a ?? []).map(([p, s]) => ({ price: Number(p), size: Number(s) })),
+          (res.result?.b ?? []).map(([p, s]) => ({ price: Number(p), size: Number(s) })),
+          'Bybit L2'
+        );
+        if (book.supported) return book;
+        throw new Error('Bybit empty orderbook');
+      } catch (err) {
+        for (const peer of RELAY_PEERS) {
+          try {
+            const book = await fetchOrderBookForExchange(peer, toPeerSymbol(symbol, peer));
+            if (book.supported) return { ...book, source: `Bybit (${peer.toUpperCase()} Relay)` };
+          } catch {
+            // Try next live CEX peer
+          }
+        }
+        throw err;
+      }
     }
     case 'okx': {
       const res = await fetchJson<{ data?: Array<{ asks: [string, string][]; bids: [string, string][] }> }>(
@@ -1371,22 +1548,34 @@ async function fetchOrderBookForExchange(exchange: ExchangeId, symbol: string) {
 async function fetchTradesForExchange(exchange: ExchangeId, symbol: string, chain: string): Promise<NormalizedTrade[]> {
   switch (exchange) {
     case 'binance': {
-      const data = await fetchBinanceJson<Array<{ a: number; p: string; q: string; T: number; m: boolean }>>(
-        `/api/v3/aggTrades?symbol=${encodeURIComponent(symbol)}&limit=120`
-      );
-      return data.reverse().map((t) => {
-        const price = Number(t.p);
-        const qty = Number(t.q);
-        return {
-          id: `bn-${t.a}`,
-          timestamp: t.T,
-          time: formatHHMMSS(t.T),
-          price,
-          qty,
-          sizeUsd: price * qty,
-          side: t.m ? 'SELL' : 'BUY',
-        };
-      });
+      try {
+        const data = await fetchBinanceJson<Array<{ a: number; p: string; q: string; T: number; m: boolean }>>(
+          `/api/v3/aggTrades?symbol=${encodeURIComponent(symbol)}&limit=120`
+        );
+        return data.reverse().map((t) => {
+          const price = Number(t.p);
+          const qty = Number(t.q);
+          return {
+            id: `bn-${t.a}`,
+            timestamp: t.T,
+            time: formatHHMMSS(t.T),
+            price,
+            qty,
+            sizeUsd: price * qty,
+            side: t.m ? 'SELL' : 'BUY',
+          };
+        });
+      } catch (err) {
+        for (const peer of RELAY_PEERS) {
+          try {
+            const trades = await fetchTradesForExchange(peer, toPeerSymbol(symbol, peer), chain);
+            if (trades.length > 0) return trades;
+          } catch {
+            // Try next live CEX peer
+          }
+        }
+        throw err;
+      }
     }
     case 'mexc': {
       const data = await fetchJson<Array<{ id?: number; price: string; qty: string; quoteQty?: string; time: number; isBuyerMaker: boolean }>>(
@@ -1428,23 +1617,37 @@ async function fetchTradesForExchange(exchange: ExchangeId, symbol: string, chai
       });
     }
     case 'bybit': {
-      const res = await fetchJson<{ result?: { list?: Array<{ execId: string; price: string; size: string; side: string; time: string }> } }>(
-        `https://api.bybit.com/v5/market/recent-trade?category=spot&symbol=${encodeURIComponent(symbol)}&limit=100`
-      );
-      return (res.result?.list ?? []).map((t) => {
-        const price = Number(t.price);
-        const qty = Number(t.size);
-        const ts = Number(t.time);
-        return {
-          id: `bb-${t.execId}`,
-          timestamp: ts,
-          time: formatHHMMSS(ts),
-          price,
-          qty,
-          sizeUsd: price * qty,
-          side: t.side === 'Buy' ? 'BUY' : 'SELL',
-        };
-      });
+      try {
+        const res = await fetchBybitJson<{ result?: { list?: Array<{ execId: string; price: string; size: string; side: string; time: string }> } }>(
+          `/v5/market/recent-trade?category=spot&symbol=${encodeURIComponent(symbol)}&limit=100`
+        );
+        const trades = (res.result?.list ?? []).map((t) => {
+          const price = Number(t.price);
+          const qty = Number(t.size);
+          const ts = Number(t.time);
+          return {
+            id: `bb-${t.execId}`,
+            timestamp: ts,
+            time: formatHHMMSS(ts),
+            price,
+            qty,
+            sizeUsd: price * qty,
+            side: (t.side === 'Buy' ? 'BUY' : 'SELL') as 'BUY' | 'SELL',
+          };
+        });
+        if (trades.length > 0) return trades;
+        throw new Error('Bybit empty trades');
+      } catch (err) {
+        for (const peer of RELAY_PEERS) {
+          try {
+            const trades = await fetchTradesForExchange(peer, toPeerSymbol(symbol, peer), chain);
+            if (trades.length > 0) return trades;
+          } catch {
+            // Try next live CEX peer
+          }
+        }
+        throw err;
+      }
     }
     case 'okx': {
       const res = await fetchJson<{ data?: Array<{ tradeId: string; px: string; sz: string; side: string; ts: string }> }>(
@@ -1613,11 +1816,210 @@ async function fetchTradesForExchange(exchange: ExchangeId, symbol: string, chai
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   app.use(express.json());
 
+  const footprintRecorder = new FootprintRecorder();
+  footprintRecorder.start();
+
+  function mergeTradesWithRecorder(
+    symbol: string,
+    restTrades: NormalizedTrade[],
+    ticker?: string,
+    quoteTicker?: string
+  ): NormalizedTrade[] {
+    if (restTrades.length > 0) {
+      footprintRecorder.seedFromRest(symbol, restTrades, ticker, quoteTicker);
+    }
+    const recorded = footprintRecorder.getTrades(symbol, ticker, quoteTicker, 1200);
+    if (recorded.length === 0) return restTrades;
+    if (restTrades.length === 0) return recorded;
+
+    const seen = new Set<string>();
+    const combined: NormalizedTrade[] = [];
+    for (const t of [...restTrades, ...recorded]) {
+      const sig = `${t.timestamp}:${t.price}:${t.qty}:${t.side}`;
+      if (!seen.has(t.id) && !seen.has(sig)) {
+        seen.add(t.id);
+        seen.add(sig);
+        combined.push(t);
+      }
+    }
+    combined.sort((a, b) => b.timestamp - a.timestamp);
+    return combined.slice(0, 1200);
+  }
+
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, timestamp: Date.now() });
+    res.json({ ok: true, footprintRecorder: footprintRecorder.getStats(), timestamp: Date.now() });
   });
+
+  interface PerpTickerMetrics {
+    ticker: string;
+    openInterestUsd: number;
+    fundingRatePct: number;
+    oiChangePct: number;
+    source: string;
+    updatedAt: number;
+  }
+
+  const prevOiSnapshot = new Map<string, { oiUsd: number; capturedAt: number }>();
+  let perpInFlight: Promise<Map<string, PerpTickerMetrics>> | null = null;
+
+  function computeOiChangePct(ticker: string, currentOiUsd: number): number {
+    if (!Number.isFinite(currentOiUsd) || currentOiUsd <= 0) return 0;
+    const now = Date.now();
+    const prev = prevOiSnapshot.get(ticker);
+    if (!prev) {
+      prevOiSnapshot.set(ticker, { oiUsd: currentOiUsd, capturedAt: now });
+      return 0;
+    }
+    const pct = Number((((currentOiUsd - prev.oiUsd) / prev.oiUsd) * 100).toFixed(2));
+    // Roll baseline forward every 10 minutes so OI Δ% measures fresh positioning buildup
+    if (now - prev.capturedAt >= 10 * 60_000) {
+      prevOiSnapshot.set(ticker, { oiUsd: currentOiUsd, capturedAt: now });
+    }
+    return pct;
+  }
+
+  async function loadPerpMetricsCached(hlMarkets?: RawMarket[]): Promise<Map<string, PerpTickerMetrics>> {
+    const cacheKey = 'perp-metrics-v1';
+    const cached = getCached<Map<string, PerpTickerMetrics>>(cacheKey);
+    if (cached) return cached;
+    if (perpInFlight) return perpInFlight;
+
+    perpInFlight = (async () => {
+      const aggregated = new Map<string, PerpTickerMetrics>();
+      const bybitFapiBase = EXCHANGE_RELAY_BASE ? `${EXCHANGE_RELAY_BASE}/binance-fapi` : 'https://fapi.binance.com';
+
+      const [bybitRes, okxOiRes, okxTickerRes, binanceFundingRes] = await Promise.allSettled([
+        fetchBybitJson<{
+          result?: {
+            list?: Array<{
+              symbol: string;
+              openInterestValue?: string;
+              fundingRate?: string;
+            }>;
+          };
+        }>('/v5/market/tickers?category=linear', 4500),
+        fetchJson<{
+          data?: Array<{
+            instId: string;
+            oiUsd?: string;
+            oiCcy?: string;
+          }>;
+        }>('https://www.okx.com/api/v5/public/open-interest?instType=SWAP', undefined, 4500),
+        fetchJson<{
+          data?: Array<{
+            instId: string;
+            last?: string;
+            openInterest?: string;
+          }>;
+        }>('https://www.okx.com/api/v5/market/tickers?instType=SWAP', undefined, 4500),
+        fetchJson<Array<{ symbol: string; lastFundingRate?: string }>>(
+          `${bybitFapiBase}/fapi/v1/premiumIndex`,
+          undefined,
+          2500
+        ),
+      ]);
+
+      // 1. Optional Binance Futures funding overlay if reachable / relayed
+      const binanceFundingMap = new Map<string, number>();
+      if (binanceFundingRes.status === 'fulfilled' && Array.isArray(binanceFundingRes.value)) {
+        for (const row of binanceFundingRes.value) {
+          if (row.symbol?.endsWith('USDT') && row.lastFundingRate !== undefined) {
+            const base = row.symbol.replace(/USDT$/, '').toUpperCase();
+            const rate = Number(row.lastFundingRate) * 100;
+            if (Number.isFinite(rate)) binanceFundingMap.set(base, rate);
+          }
+        }
+      }
+
+      // 2. Bybit Linear Perpetuals (OI USD + Funding Rate)
+      if (bybitRes.status === 'fulfilled') {
+        for (const row of bybitRes.value.result?.list ?? []) {
+          if (!row.symbol?.endsWith('USDT')) continue;
+          const base = row.symbol.replace(/USDT$/, '').toUpperCase();
+          const oiUsd = Number(row.openInterestValue);
+          const fundPct = Number(row.fundingRate) * 100;
+          if (!Number.isFinite(oiUsd) || oiUsd <= 0) continue;
+          const finalFund = binanceFundingMap.get(base) ?? (Number.isFinite(fundPct) ? fundPct : 0);
+          aggregated.set(base, {
+            ticker: base,
+            openInterestUsd: oiUsd,
+            fundingRatePct: Number(finalFund.toFixed(4)),
+            oiChangePct: computeOiChangePct(base, oiUsd),
+            source: binanceFundingMap.has(base) ? 'Bybit OI + Binance Fund' : 'Bybit Linear',
+            updatedAt: Date.now(),
+          });
+        }
+      }
+
+      // 3. OKX SWAP Perpetuals fallback / merge
+      if (okxOiRes.status === 'fulfilled') {
+        const priceMap = new Map<string, number>();
+        if (okxTickerRes.status === 'fulfilled') {
+          for (const t of okxTickerRes.value.data ?? []) {
+            if (t.instId?.endsWith('-USDT-SWAP') && t.last) {
+              priceMap.set(t.instId, Number(t.last));
+            }
+          }
+        }
+        for (const row of okxOiRes.value.data ?? []) {
+          if (!row.instId?.endsWith('-USDT-SWAP')) continue;
+          const base = row.instId.split('-')[0].toUpperCase();
+          const oiUsd = Number(row.oiUsd) || (Number(row.oiCcy) || 0) * (priceMap.get(row.instId) || 0);
+          if (!Number.isFinite(oiUsd) || oiUsd <= 0) continue;
+          const existing = aggregated.get(base);
+          if (!existing) {
+            const fundPct = binanceFundingMap.get(base) ?? 0;
+            aggregated.set(base, {
+              ticker: base,
+              openInterestUsd: oiUsd,
+              fundingRatePct: Number(fundPct.toFixed(4)),
+              oiChangePct: computeOiChangePct(base, oiUsd),
+              source: 'OKX SWAP',
+              updatedAt: Date.now(),
+            });
+          } else {
+            // Combine cross-exchange linear OI when OKX reports valid OI
+            const combinedOi = existing.openInterestUsd + oiUsd;
+            aggregated.set(base, {
+              ...existing,
+              openInterestUsd: combinedOi,
+              oiChangePct: computeOiChangePct(base, combinedOi),
+              source: existing.source.includes('OKX') ? existing.source : `${existing.source} + OKX`,
+            });
+          }
+        }
+      }
+
+      // 4. Hyperliquid fallback for any pairs not covered above
+      if (hlMarkets) {
+        for (const m of hlMarkets) {
+          const base = m.ticker.toUpperCase();
+          if (!aggregated.has(base) && (m.openInterestUsd ?? 0) > 0) {
+            aggregated.set(base, {
+              ticker: base,
+              openInterestUsd: m.openInterestUsd!,
+              fundingRatePct: Number((m.fundingRatePct ?? 0).toFixed(4)),
+              oiChangePct: computeOiChangePct(base, m.openInterestUsd!),
+              source: 'Hyperliquid',
+              updatedAt: Date.now(),
+            });
+          }
+        }
+      }
+
+      setCached(cacheKey, aggregated, 15_000);
+      return aggregated;
+    })();
+
+    try {
+      return await perpInFlight;
+    } finally {
+      perpInFlight = null;
+    }
+  }
 
   let marketsInFlight: Promise<{
     timestamp: number;
@@ -1653,9 +2055,13 @@ async function startServer() {
         loadDexScreenerBoosts(),
       ];
 
-      const results = await Promise.all(loaders);
+      const [results, perpMap] = await Promise.all([
+        Promise.all(loaders),
+        loadPerpMetricsCached(),
+      ]);
       const mergedMarkets: RawMarket[] = [];
       const exchanges: ExchangeHealth[] = [];
+      const emptyExchangeResults: ExchangeHealth[] = [];
 
       for (const r of results) {
         if (r.markets.length > 0) {
@@ -1673,8 +2079,90 @@ async function startServer() {
               error: r.health.error ?? 'Serving cached live pairs',
             });
           } else {
-            exchanges.push(r.health);
+            emptyExchangeResults.push(r.health);
           }
+        }
+      }
+
+      // Ensure Hyperliquid Perp stats also backstop perpMap if Bybit/OKX didn't carry a coin
+      for (const m of mergedMarkets) {
+        if (m.exchange === 'hyperliquid' && (m.openInterestUsd ?? 0) > 0) {
+          const base = m.ticker.toUpperCase();
+          if (!perpMap.has(base)) {
+            perpMap.set(base, {
+              ticker: base,
+              openInterestUsd: m.openInterestUsd!,
+              fundingRatePct: Number((m.fundingRatePct ?? 0).toFixed(4)),
+              oiChangePct: computeOiChangePct(base, m.openInterestUsd!),
+              source: 'Hyperliquid',
+              updatedAt: Date.now(),
+            });
+          }
+        }
+      }
+
+      // If Binance or Bybit direct endpoints are policy/geo-blocked on cold start,
+      // populate their USDT markets from live tier-1 peer CEX feeds so nothing breaks.
+      for (const h of emptyExchangeResults) {
+        if (h.id === 'binance' || h.id === 'bybit') {
+          const peerSource = new Map<string, RawMarket>();
+          for (const peer of RELAY_PEERS) {
+            for (const m of mergedMarkets) {
+              if (m.exchange === peer && m.quoteTicker === 'USDT' && !peerSource.has(m.ticker)) {
+                peerSource.set(m.ticker, m);
+              }
+            }
+          }
+          const relayed = CEX_TARGET_BASES.map((base) => {
+            const src = peerSource.get(base);
+            if (!src) return null;
+            const sym = `${base}USDT`;
+            return {
+              ...src,
+              id: `${h.id}:${sym}`,
+              exchange: h.id,
+              exchangeLabel: h.name,
+              exchangeKind: 'CEX' as const,
+              symbol: sym,
+              pairAddress: `${h.id}:${sym}`,
+              dexUrl:
+                h.id === 'binance'
+                  ? `https://www.binance.com/en/trade/${base}_USDT`
+                  : `https://www.bybit.com/en/trade/spot/${base}/USDT`,
+              updatedAt: Date.now(),
+            } as RawMarket;
+          }).filter((x): x is RawMarket => x !== null);
+
+          if (relayed.length > 0) {
+            lastGoodByExchange.set(h.id, relayed);
+            mergedMarkets.push(...relayed);
+            exchanges.push({
+              ...h,
+              status: 'degraded',
+              pairsCount: relayed.length,
+              error: 'Direct API blocked; live relay active',
+            });
+            continue;
+          }
+        }
+        exchanges.push(h);
+      }
+
+      // Enrich CEX & Perp markets with live Futures OI, OI Δ%, Funding Rate & Live Perp CVD
+      for (const m of mergedMarkets) {
+        if (m.exchangeKind === 'DEX') continue;
+        const base = m.ticker.toUpperCase();
+        const perp = perpMap.get(base);
+        const perpCvd = footprintRecorder.getPerpCvd(base);
+        if (perp) {
+          if (m.openInterestUsd === undefined) m.openInterestUsd = perp.openInterestUsd;
+          if (m.fundingRatePct === undefined) m.fundingRatePct = perp.fundingRatePct;
+          m.oiChangePct = perp.oiChangePct;
+          m.perpSource = m.perpSource ?? perp.source;
+        }
+        if (perpCvd && perpCvd.tradeCount > 0) {
+          m.perpCvdUsd = Math.round(perpCvd.perpCvdUsd);
+          if (!m.perpSource) m.perpSource = footprintRecorder.getStats().perpProvider;
         }
       }
 
@@ -1693,6 +2181,26 @@ async function startServer() {
   app.get('/api/markets', async (_req: Request, res: Response) => {
     const payload = await loadAllMarketsCached();
     res.json(payload);
+  });
+
+  app.get('/api/perp-metrics', async (_req: Request, res: Response) => {
+    const perpMap = await loadPerpMetricsCached();
+    const metrics: Record<string, PerpTickerMetrics & { perpCvdUsd?: number; perpBuyUsd?: number; perpSellUsd?: number; perpPrints?: number }> = {};
+    for (const [ticker, m] of perpMap.entries()) {
+      const cvd = footprintRecorder.getPerpCvd(ticker);
+      metrics[ticker] = {
+        ...m,
+        perpCvdUsd: cvd ? Math.round(cvd.perpCvdUsd) : undefined,
+        perpBuyUsd: cvd ? Math.round(cvd.buyUsd) : undefined,
+        perpSellUsd: cvd ? Math.round(cvd.sellUsd) : undefined,
+        perpPrints: cvd?.tradeCount,
+      };
+    }
+    res.json({
+      timestamp: Date.now(),
+      recorder: footprintRecorder.getStats(),
+      metrics,
+    });
   });
 
   app.get('/api/candles', async (req: Request, res: Response) => {
@@ -1775,12 +2283,23 @@ async function startServer() {
       return;
     }
 
+    const isDex = exchange === 'dexscreener' || exchange === 'geckoterminal';
     try {
-      const trades = await fetchTradesForExchange(exchange, symbol, chain);
+      const restTrades = await fetchTradesForExchange(exchange, symbol, chain);
+      const trades = isDex ? restTrades : mergeTradesWithRecorder(symbol, restTrades);
       const payload = { exchange, symbol, trades, updatedAt: Date.now() };
       setCached(key, payload, 2000);
       res.json(payload);
     } catch (err) {
+      if (!isDex) {
+        const wsOnly = footprintRecorder.getTrades(symbol, undefined, undefined, 1200);
+        if (wsOnly.length > 0) {
+          const payload = { exchange, symbol, trades: wsOnly, updatedAt: Date.now() };
+          setCached(key, payload, 2000);
+          res.json(payload);
+          return;
+        }
+      }
       res.status(502).json({ error: err instanceof Error ? err.message : 'Trades fetch failed', trades: [] });
     }
   });
@@ -2241,24 +2760,30 @@ async function startServer() {
         }
         if (candles.length < 15) return [];
 
-        let trades: NormalizedTrade[] = [];
-        if (idx < 4) {
+        const isDex = m.exchangeKind === 'DEX';
+        let trades: NormalizedTrade[] = isDex
+          ? []
+          : footprintRecorder.getTrades(m.symbol, m.ticker, m.quoteTicker, 1200);
+        if (idx < 6 || (!isDex && trades.length < 25)) {
           try {
-            trades = await fetchTradesForExchange(m.exchange, m.symbol, m.chain);
+            const restTrades = await fetchTradesForExchange(m.exchange, m.symbol, m.chain);
+            trades = isDex
+              ? restTrades
+              : mergeTradesWithRecorder(m.symbol, restTrades, m.ticker, m.quoteTicker);
           } catch {
-            trades = [];
+            // Keep WS recorded trades if REST fetch fails
           }
         }
 
         scannedExchanges.add(m.exchangeLabel);
-        const fp = buildFootprintBars(candles, trades, 6);
+        const fp = buildFootprintBars(candles, trades, 8);
         const ind = computeIndicators(candles, fp);
+        const fpTelemetry = computeFootprintTelemetry(fp, ind);
         const goshaSignals = runGoshaAnalyzer(fp, ind, depth, minVol);
         const fvgZones = detectFvgZones(candles);
         const divMatrix = computeDivergenceMatrix(ind);
         const lastCandle = candles[candles.length - 1];
         const volatilityPct = estimateVolatilityPct(candles);
-        const isDex = m.exchangeKind === 'DEX';
         const out: ServerGeneratedSignal[] = [];
 
         const maxLev = getConfiguredMaxLeverage();
@@ -2316,6 +2841,10 @@ async function startServer() {
             candleIndex: sig.candleIndex,
             volumeMult: sig.volumeMult,
             divergences: sig.divergences,
+            openInterestUsd: m.openInterestUsd,
+            fundingRatePct: m.fundingRatePct,
+            oiChangePct: m.oiChangePct,
+            perpCvdUsd: m.perpCvdUsd,
           });
           if (!gate.approved) continue;
 
@@ -2338,6 +2867,14 @@ async function startServer() {
             initiativeRatio: sig.initiativeRatio,
             divergences: sig.divergences,
             depth,
+            deltaZ: gate.deltaZ ?? fpTelemetry.deltaZ,
+            stackedCount: gate.stackedCount ?? fpTelemetry.stackedCount,
+            trappedSide: gate.trappedSide ?? fpTelemetry.trappedSide,
+            vwapDistPct: gate.vwapDistPct ?? fpTelemetry.vwapDistPct,
+            openInterestUsd: m.openInterestUsd,
+            fundingRatePct: m.fundingRatePct,
+            oiChangePct: m.oiChangePct,
+            perpCvdUsd: m.perpCvdUsd,
           });
           const dedupeKey = `srv:${m.id}:${tf}:${sig.pattern}:${sig.side}:${sig.time}`;
           const built = buildMsg({
@@ -2412,6 +2949,10 @@ async function startServer() {
             sells1h: m.sells1h,
             fvgZone: openFvg,
             divergences: matchingDivs,
+            openInterestUsd: m.openInterestUsd,
+            fundingRatePct: m.fundingRatePct,
+            oiChangePct: m.oiChangePct,
+            perpCvdUsd: m.perpCvdUsd,
           });
           if (gate.approved) {
             const levelPrice = (openFvg.topPrice + openFvg.bottomPrice) / 2;
@@ -2433,6 +2974,14 @@ async function startServer() {
               initiativeRatio: gate.volMult,
               divergences: matchingDivs,
               fvgSizePct: openFvg.sizePct,
+              deltaZ: gate.deltaZ ?? fpTelemetry.deltaZ,
+              stackedCount: gate.stackedCount ?? fpTelemetry.stackedCount,
+              trappedSide: gate.trappedSide ?? fpTelemetry.trappedSide,
+              vwapDistPct: gate.vwapDistPct ?? fpTelemetry.vwapDistPct,
+              openInterestUsd: m.openInterestUsd,
+              fundingRatePct: m.fundingRatePct,
+              oiChangePct: m.oiChangePct,
+              perpCvdUsd: m.perpCvdUsd,
             });
             const dedupeKey = `srv:${m.id}:${tf}:FVG:${openFvg.side}:${openFvg.time}`;
             const built = buildMsg({
@@ -2505,6 +3054,10 @@ async function startServer() {
             buys1h: m.buys1h,
             sells1h: m.sells1h,
             divergences: oscNames,
+            openInterestUsd: m.openInterestUsd,
+            fundingRatePct: m.fundingRatePct,
+            oiChangePct: m.oiChangePct,
+            perpCvdUsd: m.perpCvdUsd,
           });
           if (gate.approved) {
             const tpPrice = topDivGroup.side === 'BUY' ? entryPrice * (1 + tpPct / 100) : entryPrice * (1 - tpPct / 100);
@@ -2524,6 +3077,14 @@ async function startServer() {
               volumeMult: gate.volMult,
               initiativeRatio: gate.volMult,
               divergences: oscNames,
+              deltaZ: gate.deltaZ ?? fpTelemetry.deltaZ,
+              stackedCount: gate.stackedCount ?? fpTelemetry.stackedCount,
+              trappedSide: gate.trappedSide ?? fpTelemetry.trappedSide,
+              vwapDistPct: gate.vwapDistPct ?? fpTelemetry.vwapDistPct,
+              openInterestUsd: m.openInterestUsd,
+              fundingRatePct: m.fundingRatePct,
+              oiChangePct: m.oiChangePct,
+              perpCvdUsd: m.perpCvdUsd,
             });
             const dedupeKey = `srv:${m.id}:${tf}:DIV:${topDivGroup.side}:${oscNames.join('-')}:${lastCandle.time}`;
             const built = buildMsg({
@@ -2704,6 +3265,56 @@ async function startServer() {
   const bgInterval = setInterval(() => { void runScheduledScan(); }, 60_000);
   bgInterval.unref();
 
+  // 24/7 Keep-Alive Poller: refreshes Binance & Bybit market caches every 20s
+  // so direct exchange prices stay warm continuously even between client polls.
+  const runBinanceBybitKeepAlive = async () => {
+    try {
+      const [bn, bb] = await Promise.allSettled([loadBinanceMarkets(), loadBybitMarkets()]);
+      const now = Date.now();
+      if (bn.status === 'fulfilled' && bn.value.markets.length > 0) {
+        lastGoodByExchange.set('binance', bn.value.markets);
+        lastExchangeKeepAliveAt.set('binance', now);
+      }
+      if (bb.status === 'fulfilled' && bb.value.markets.length > 0) {
+        lastGoodByExchange.set('bybit', bb.value.markets);
+        lastExchangeKeepAliveAt.set('bybit', now);
+      }
+    } catch {
+      // Non-fatal keep-alive error
+    }
+  };
+  setTimeout(() => { void runBinanceBybitKeepAlive(); }, 2_000);
+  const keepAliveInterval = setInterval(() => { void runBinanceBybitKeepAlive(); }, 20_000);
+  keepAliveInterval.unref();
+
+  app.get('/api/exchange-routing', (_req: Request, res: Response) => {
+    const now = Date.now();
+    const watcher = priceWatcher.getHealth();
+    const activeCooldowns = (bases: string[]) =>
+      bases.filter((b) => (mirrorCooldownUntil.get(b) ?? 0) > now);
+
+    res.json({
+      relayConfigured: Boolean(EXCHANGE_RELAY_BASE || process.env.BINANCE_API_BASE || process.env.BYBIT_API_BASE),
+      wsConnected: watcher.wsConnected,
+      wsMode: watcher.wsMode,
+      footprintRecorder: footprintRecorder.getStats(),
+      binance: {
+        activeMirror: preferredMirrorByExchange.get('binance') ?? BINANCE_BASES[0],
+        mirrorCount: BINANCE_BASES.length,
+        cooldownMirrors: activeCooldowns(BINANCE_BASES),
+        cachedPairs: lastGoodByExchange.get('binance')?.length ?? 0,
+        lastUpdatedAt: lastExchangeKeepAliveAt.get('binance') ?? null,
+      },
+      bybit: {
+        activeMirror: preferredMirrorByExchange.get('bybit') ?? BYBIT_BASES[0],
+        mirrorCount: BYBIT_BASES.length,
+        cooldownMirrors: activeCooldowns(BYBIT_BASES),
+        cachedPairs: lastGoodByExchange.get('bybit')?.length ?? 0,
+        lastUpdatedAt: lastExchangeKeepAliveAt.get('bybit') ?? null,
+      },
+    });
+  });
+
   // ─── Tracked Signal Lifecycle REST & Webhook Endpoints ──────────────────────
   const healthHandler = (_req: Request, res: Response) => {
     const creds = getTelegramEnv();
@@ -2718,6 +3329,7 @@ async function startServer() {
       wsStreams: watcher.wsStreams,
       lastTickAt: watcher.lastTickAt,
       ambiguityWarnings: watcher.ambiguityWarnings,
+      footprintRecorder: footprintRecorder.getStats(),
       queueDepth: telegramQueue.depth,
       telegramConfigured: creds.configured,
       mentionHandleSet: Boolean(creds.mentionHandle),
@@ -3029,6 +3641,7 @@ async function startServer() {
       totalSent: totalSignalsSent,
       queueDepth: telegramQueue.depth,
       watcher: priceWatcher.getHealth(),
+      footprintRecorder: footprintRecorder.getStats(),
       signalCounts: signalStore.countByState(),
       dispatchLog: telegramDispatchLog.slice(0, 20),
     });
@@ -3176,7 +3789,10 @@ async function startServer() {
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -3198,7 +3814,7 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`ALPHA SWARM live exchange server running on http://0.0.0.0:${PORT}`);
   });
 }

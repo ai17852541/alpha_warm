@@ -18,6 +18,7 @@ import {
   buildFootprintBars,
   computeAutoLeverage,
   computeDivergenceMatrix,
+  computeFootprintTelemetry,
   computeIndicators,
   DEFAULT_SIGNAL_SL_PCT,
   DEFAULT_SIGNAL_TP_PCT,
@@ -125,12 +126,13 @@ export function GoshaTelegramPanel({
 
   const candles = token.candles[timeframe] ?? [];
 
-  const { gatedGoshaSignals, gatedFvgs, divMatrix, filteredBigCount } = useMemo(() => {
-    const fp = buildFootprintBars(candles, realTrades, 6);
+  const { gatedGoshaSignals, gatedFvgs, divMatrix, fpTelemetry, filteredBigCount } = useMemo(() => {
+    const fp = buildFootprintBars(candles, realTrades, 8);
     const ind = computeIndicators(candles, fp);
     const gosha = runGoshaAnalyzer(fp, ind, goshaDepth, goshaMinVol);
     const fvgs = detectFvgZones(candles);
     const divs = computeDivergenceMatrix(ind);
+    const tel = computeFootprintTelemetry(fp, ind);
     const bigPrints = realTrades.filter((t) => t.sizeUsd >= minPrintUsd).length;
     const isDex = token.exchangeKind === 'DEX';
 
@@ -152,6 +154,10 @@ export function GoshaTelegramPanel({
         candleIndex: sig.candleIndex,
         volumeMult: sig.volumeMult,
         divergences: sig.divergences,
+        openInterestUsd: token.openInterestUsd,
+        fundingRatePct: token.fundingRatePct,
+        oiChangePct: token.oiChangePct,
+        perpCvdUsd: token.perpCvdUsd,
       });
       return { sig, gate };
     });
@@ -179,6 +185,10 @@ export function GoshaTelegramPanel({
           sells1h: token.safety.sells1h ?? undefined,
           fvgZone: z,
           divergences: matchingDivs,
+          openInterestUsd: token.openInterestUsd,
+          fundingRatePct: token.fundingRatePct,
+          oiChangePct: token.oiChangePct,
+          perpCvdUsd: token.perpCvdUsd,
         });
         return { zone: z, gate };
       });
@@ -187,6 +197,7 @@ export function GoshaTelegramPanel({
       gatedGoshaSignals: goshaWithGate,
       gatedFvgs: fvgsWithGate,
       divMatrix: divs,
+      fpTelemetry: tel,
       filteredBigCount: bigPrints,
     };
   }, [candles, realTrades, goshaDepth, goshaMinVol, minPrintUsd, token]);
@@ -459,6 +470,14 @@ export function GoshaTelegramPanel({
                 initiativeRatio: sig.initiativeRatio,
                 divergences: sig.divergences,
                 depth: goshaDepth,
+                deltaZ: gate.deltaZ ?? fpTelemetry.deltaZ,
+                stackedCount: gate.stackedCount ?? fpTelemetry.stackedCount,
+                trappedSide: gate.trappedSide ?? fpTelemetry.trappedSide,
+                vwapDistPct: gate.vwapDistPct ?? fpTelemetry.vwapDistPct,
+                openInterestUsd: token.openInterestUsd,
+                fundingRatePct: token.fundingRatePct,
+                oiChangePct: token.oiChangePct,
+                perpCvdUsd: token.perpCvdUsd,
               });
               const tgText = formatGoshaTelegramMessage(
                 token,
@@ -642,6 +661,14 @@ export function GoshaTelegramPanel({
                       initiativeRatio: gate.volMult,
                       divergences: [],
                       fvgSizePct: z.sizePct,
+                      deltaZ: gate.deltaZ ?? fpTelemetry.deltaZ,
+                      stackedCount: gate.stackedCount ?? fpTelemetry.stackedCount,
+                      trappedSide: gate.trappedSide ?? fpTelemetry.trappedSide,
+                      vwapDistPct: gate.vwapDistPct ?? fpTelemetry.vwapDistPct,
+                      openInterestUsd: token.openInterestUsd,
+                      fundingRatePct: token.fundingRatePct,
+                      oiChangePct: token.oiChangePct,
+                      perpCvdUsd: token.perpCvdUsd,
                     });
                     void handleTrackAndSend({
                       exchange: token.exchange,
